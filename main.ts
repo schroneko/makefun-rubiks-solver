@@ -1,15 +1,6 @@
-// Hybrid Rubik's Cube Solver:
-//   1. Fast 6-view (3-axis x {forward, inverse}) Kociemba Two-Phase with:
-//      - L1-cache-blocked symmetry-reduced FlipSliceTwist PDB (exact 0..9, 10+ lower bound)
-//      - 3-axis FST9 + exact 8-corner PDB total-length pruning inside Phase 1
-//      - L1-cached 1D twist/flip/slice pre-filters & inline togo===1 leaf check
-//      - Exact depth-<=6 Phase 2 hash table (146,635 states, zero collisions)
-//      - Zero-waste Phase 1 depth resumption across passes
-//   2. Exact IDA* solution shortener using 3-axis FST9 + exact 8-corner PDB + exact depth-<=5
-//      full-cube hash table (621,649 states), applied to contiguous solution windows, LNS
-//      alternative-segment window swaps, and whole-cube / inverse-cube sub-problems under a
-//      strictly deterministic node budget.
-// Zero dependencies, no clock reads, 100% deterministic, Node 22 erasable TypeScript.
+// Deterministic Rubik's Cube solver. A six-view two-phase search supplies
+// an initial solution. A two-ended search then matches short words in
+// subgroup cosets and solves the intervening permutation in phase two.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -280,14 +271,16 @@ const axis2Move = symMove[sAxis2];
 // 3. Coordinate Encoders & Basic Move Tables
 // ============================================================
 const FACT = [1, 1, 2, 6, 24, 120, 720, 5040, 40320];
-function encodePerm8(p: Int8Array | number[]): number {
-  let idx = 0;
+const popcount = new Uint8Array(256);
+for (let mask = 1; mask < 256; mask++) popcount[mask] = popcount[mask >> 1] + (mask & 1);
+function encodePerm8(p: ArrayLike<number>): number {
+  let available = 255, rank = 0;
   for (let i = 0; i < 7; i++) {
-    let sm = 0;
-    for (let j = i + 1; j < 8; j++) if (p[j] < p[i]) sm++;
-    idx = idx * (8 - i) + sm;
+    const bit = 1 << p[i];
+    rank = rank * (8 - i) + popcount[available & (bit - 1)];
+    available ^= bit;
   }
-  return idx;
+  return rank;
 }
 function decodePerm8(idx: number, out: Int8Array): void {
   const u = [0, 1, 2, 3, 4, 5, 6, 7];
@@ -394,7 +387,7 @@ const flipDist = bfs1D(2048, flipMove);
 const sliceDist = bfs1D(495, slice1Move);
 
 // ============================================================
-// 4. Symmetry Tables, Phase 2 PDBs, PHASE2_D6_MAP, FST9, CornerPDB, DEPTH5_MAP
+// 4. Symmetry tables and pruning databases for both phases
 // ============================================================
 const coConj = new Uint16Array(2187 * 16);
 {
@@ -516,7 +509,7 @@ function p2Insert(cp: number, ud: number, sl2: number, val: number): void {
   for (let d = 0; d <= 6; d++) dfsP2(0, d, 0, 0, 0, 6, 0);
 }
 
-// L1-Cache-Blocked FlipSliceTwist PDB (exact 0..9, 10+ unvisited; 70.5 MB)
+// Flip-slice-twist distances through depth eight. Unvisited entries have lower bound nine.
 const ROW_BYTES = 1094;
 const fsClass = new Uint16Array(2048 * 495).fill(65535);
 const fsSym = new Uint8Array(2048 * 495);
@@ -551,7 +544,7 @@ const fsStab: number[] = [];
   }
 }
 const N_FS_CLASS = fsRep.length;
-const fstPdb = new Uint8Array(N_FS_CLASS * ROW_BYTES).fill(0xAA);
+const fstPdb = new Uint8Array(N_FS_CLASS * ROW_BYTES).fill(0x99);
 {
   const coMoveSym = new Uint16Array(18 * 16 * 2187);
   for (let m = 0; m < 18; m++) for (let s = 0; s < 16; s++) {
@@ -563,12 +556,12 @@ const fstPdb = new Uint8Array(N_FS_CLASS * ROW_BYTES).fill(0xAA);
     const raw = fsRep[cid], fl = (raw / 495) | 0, sl = raw - fl * 495, flB = fl * 18, slB = sl * 18, outB = cid * 18;
     for (let m = 0; m < 18; m++) { const nraw = flipMove[flB + m] * 495 + slice1Move[slB + m]; fsClassMove[outB + m] = fsClass[nraw]; fsSymMove[outB + m] = fsSym[nraw]; }
   }
-  fstPdb[0] = 0xA0;
+  fstPdb[0] = 0x90;
   const twList = new Int16Array(2187);
   const hasDepth = new Uint8Array(N_FS_CLASS);
   const nextHasDepth = new Uint8Array(N_FS_CLASS);
   hasDepth[0] = 1;
-  for (let d = 0; d <= 8; d++) {
+  for (let d = 0; d <= 7; d++) {
     const nd = d + 1;
     nextHasDepth.fill(0);
     for (let cid = 0; cid < N_FS_CLASS; cid++) {
@@ -589,19 +582,19 @@ const fstPdb = new Uint8Array(N_FS_CLASS * ROW_BYTES).fill(0xAA);
         if (stab === 1) {
           for (let k = 0; k < cnt; k++) {
             const ntw = coMoveSym[cmsBase + twList[k]], bi = nRowOff + (ntw >> 1), byte = fstPdb[bi];
-            if (ntw & 1) { if ((byte >>> 4) === 10) { fstPdb[bi] = (byte & 0x0F) | (nd << 4); touched = true; } }
-            else { if ((byte & 15) === 10) { fstPdb[bi] = (byte & 0xF0) | nd; touched = true; } }
+            if (ntw & 1) { if ((byte >>> 4) === 9) { fstPdb[bi] = (byte & 0x0F) | (nd << 4); touched = true; } }
+            else { if ((byte & 15) === 9) { fstPdb[bi] = (byte & 0xF0) | nd; touched = true; } }
           }
         } else {
           for (let k = 0; k < cnt; k++) {
             const ntw = coMoveSym[cmsBase + twList[k]], bi = nRowOff + (ntw >> 1), byte = fstPdb[bi];
-            if (((ntw & 1) ? (byte >>> 4) : (byte & 15)) === 10) {
+            if (((ntw & 1) ? (byte >>> 4) : (byte & 15)) === 9) {
               fstPdb[bi] = (ntw & 1) ? ((byte & 0x0F) | (nd << 4)) : ((byte & 0xF0) | nd);
               touched = true;
               for (let s = 1; s < 16; s++) if ((stab >> s) & 1) {
                 const stw = coConj[ntw * 16 + s], sbi = nRowOff + (stw >> 1), sb = fstPdb[sbi];
-                if (stw & 1) { if ((sb >>> 4) === 10) fstPdb[sbi] = (sb & 0x0F) | (nd << 4); }
-                else { if ((sb & 15) === 10) fstPdb[sbi] = (sb & 0xF0) | nd; }
+                if (stw & 1) { if ((sb >>> 4) === 9) fstPdb[sbi] = (sb & 0x0F) | (nd << 4); }
+                else { if ((sb & 15) === 9) fstPdb[sbi] = (sb & 0xF0) | nd; }
               }
             }
           }
@@ -611,116 +604,6 @@ const fstPdb = new Uint8Array(N_FS_CLASS * ROW_BYTES).fill(0xAA);
     }
     hasDepth.set(nextHasDepth);
   }
-}
-
-// Exact 8-Corner PDB (D4h sym-reduced, 6.05 MB, exact distances 0..11)
-const N_CP_CLASS = cpRep.length;
-const cornerPdb = new Uint8Array(N_CP_CLASS * 2187).fill(255);
-{
-  const cpClassMove = new Uint16Array(N_CP_CLASS * 18), cpSymMove = new Uint8Array(N_CP_CLASS * 18);
-  for (let cid = 0; cid < N_CP_CLASS; cid++) {
-    const cp = cpRep[cid];
-    for (let m = 0; m < 18; m++) { const ncp = cpMove[cp * 18 + m]; cpClassMove[cid * 18 + m] = cpClass[ncp]; cpSymMove[cid * 18 + m] = cpSym[ncp]; }
-  }
-  const total = N_CP_CLASS * 2187;
-  cornerPdb[0] = 0; let done = 1;
-  for (let d = 0; done < total; d++) {
-    const nd = d + 1;
-    if (d < 8) {
-      for (let cid = 0; cid < N_CP_CLASS; cid++) {
-        const row = cid * 2187, mBase = cid * 18;
-        for (let co = 0; co < 2187; co++) {
-          if (cornerPdb[row + co] !== d) continue;
-          const coBase = co * 18;
-          for (let m = 0; m < 18; m++) {
-            const ncid = cpClassMove[mBase + m], nco2 = coConj[coMove[coBase + m] * 16 + cpSymMove[mBase + m]], nidx = ncid * 2187 + nco2;
-            if (cornerPdb[nidx] === 255) {
-              cornerPdb[nidx] = nd; done++;
-              const stab = cpStab[ncid];
-              if (stab !== 1) for (let s = 1; s < 16; s++) if ((stab >> s) & 1) {
-                const sidx = ncid * 2187 + coConj[nco2 * 16 + s];
-                if (cornerPdb[sidx] === 255) { cornerPdb[sidx] = nd; done++; }
-              }
-            }
-          }
-        }
-      }
-    } else {
-      for (let cid = 0; cid < N_CP_CLASS; cid++) {
-        const row = cid * 2187, mBase = cid * 18;
-        for (let co = 0; co < 2187; co++) {
-          if (cornerPdb[row + co] !== 255) continue;
-          const coBase = co * 18;
-          for (let m = 0; m < 18; m++) {
-            const ncid = cpClassMove[mBase + m], nco2 = coConj[coMove[coBase + m] * 16 + cpSymMove[mBase + m]];
-            if (cornerPdb[ncid * 2187 + nco2] === d) { cornerPdb[row + co] = nd; done++; break; }
-          }
-        }
-      }
-    }
-  }
-}
-
-// Exact full-cube hash table for all 621,649 states at distance <= 5
-const e3Decode = new Uint8Array(1320 * 3);
-const e3Encode = new Int16Array(12 * 12 * 12).fill(-1);
-{
-  let id = 0;
-  for (let a = 0; a < 12; a++) for (let b = 0; b < 12; b++) if (b !== a) for (let c = 0; c < 12; c++) if (c !== a && c !== b) {
-    e3Encode[(a * 12 + b) * 12 + c] = id; e3Decode[id * 3] = a; e3Decode[id * 3 + 1] = b; e3Decode[id * 3 + 2] = c; id++;
-  }
-}
-const edgeSlotNext = Array.from({ length: 18 }, () => new Uint8Array(12));
-const edgeFlipNext = Array.from({ length: 18 }, () => new Uint8Array(12));
-for (let m = 0; m < 18; m++) { const c = MOVE_CUBES[m]; for (let to = 0; to < 12; to++) { edgeSlotNext[m][c.ep[to]] = to; edgeFlipNext[m][c.ep[to]] = c.eo[to]; } }
-const e3Move = new Uint16Array(10560 * 18);
-for (let pos = 0; pos < 1320; pos++) {
-  const a = e3Decode[pos * 3], b = e3Decode[pos * 3 + 1], c = e3Decode[pos * 3 + 2];
-  for (let m = 0; m < 18; m++) {
-    const npos = e3Encode[(edgeSlotNext[m][a] * 12 + edgeSlotNext[m][b]) * 12 + edgeSlotNext[m][c]];
-    const fm = (edgeFlipNext[m][a] << 2) | (edgeFlipNext[m][b] << 1) | edgeFlipNext[m][c];
-    for (let ori = 0; ori < 8; ori++) e3Move[(pos * 8 + ori) * 18 + m] = (npos << 3) | (ori ^ fm);
-  }
-}
-const getE3 = (cube: Cube, a: number, b: number, c: number): number => {
-  const pa = cube.ep.indexOf(a), pb = cube.ep.indexOf(b), pc = cube.ep.indexOf(c);
-  return (e3Encode[(pa * 12 + pb) * 12 + pc] << 3) | ((cube.eo[pa] << 2) | (cube.eo[pb] << 1) | cube.eo[pc]);
-};
-
-const D5_BITS = 21, D5_MASK = (1 << D5_BITS) - 1;
-const d5K1 = new Uint32Array(1 << D5_BITS);
-const d5K2 = new Uint32Array(1 << D5_BITS);
-const d5Val = new Uint32Array(1 << D5_BITS);
-function hashState1(cp: number, co: number, e0: number, e1: number, e2: number, e3: number): number {
-  let h = (cp * 2654435761) ^ (co * 2246822519) ^ (e0 * 3266489917) ^ (e1 * 668265263) ^ (e2 * 374761393) ^ (e3 * 1274126177);
-  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
-  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
-  return ((h ^ (h >>> 16)) >>> 0) || 1;
-}
-function hashState2(cp: number, co: number, e0: number, e1: number, e2: number, e3: number): number {
-  let h = (cp * 374761393) ^ (co * 668265263) ^ (e0 * 1274126177) ^ (e1 * 2654435761) ^ (e2 * 2246822519) ^ (e3 * 3266489917);
-  h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d);
-  h = Math.imul(h ^ (h >>> 12), 0x297a2d39);
-  return ((h ^ (h >>> 15)) >>> 0) || 1;
-}
-const SOLVED_C = new Cube();
-const S_E0 = getE3(SOLVED_C, 0, 1, 2), S_E1 = getE3(SOLVED_C, 3, 4, 5), S_E2 = getE3(SOLVED_C, 6, 7, 8), S_E3 = getE3(SOLVED_C, 9, 10, 11);
-function d5Insert(cp: number, co: number, e0: number, e1: number, e2: number, e3: number, val: number): void {
-  const k1 = hashState1(cp, co, e0, e1, e2, e3), k2 = hashState2(cp, co, e0, e1, e2, e3);
-  let idx = k1 & D5_MASK;
-  while (d5K1[idx] !== 0) { if (d5K1[idx] === k1 && d5K2[idx] === k2) return; idx = (idx + 1) & D5_MASK; }
-  d5K1[idx] = k1; d5K2[idx] = k2; d5Val[idx] = val;
-}
-{
-  const dfsD5 = (depth: number, maxD: number, cp: number, co: number, e0: number, e1: number, e2: number, e3: number, last: number, packed: number): void => {
-    if (depth === maxD) { d5Insert(cp, co, e0, e1, e2, e3, ((packed << 3) | maxD) >>> 0); return; }
-    const next = NEXT1[last], cpB = cp * 18, coB = co * 18, e0B = e0 * 18, e1B = e1 * 18, e2B = e2 * 18, e3B = e3 * 18;
-    for (let i = 0; i < next.length; i++) {
-      const m = next[i];
-      dfsD5(depth + 1, maxD, cpMove[cpB + m], coMove[coB + m], e3Move[e0B + m], e3Move[e1B + m], e3Move[e2B + m], e3Move[e3B + m], (m / 3) | 0, (packed << 5) | INV_MOVE[m]);
-    }
-  };
-  for (let d = 0; d <= 5; d++) dfsD5(0, d, 0, 0, S_E0, S_E1, S_E2, S_E3, 6, 0);
 }
 
 // ============================================================
@@ -753,7 +636,7 @@ function simplifyMoves(moves: readonly number[]): number[] {
 }
 
 // ============================================================
-// 6. Stage 1: 3-Axis-Pruned 6-View Two-Phase (FST9 + L1 filters + P2D6)
+// 6. Six-view two-phase search
 // ============================================================
 interface TPView {
   sInv: number;
@@ -791,32 +674,19 @@ function buildViews(cube: Cube, invCube: Cube): TPView[] {
 function solveTwoPhase6(
   views: TPView[],
   nodeBudget: number,
-  initialBest: number[] | null = null
-): { moves: number[] | null; nodes: number } {
-  let bestMoves: number[] | null = initialBest ? initialBest.slice() : null;
-  let bestLen = initialBest ? initialBest.length : 23;
+  firstSolution = false
+): number[] | null {
+  let bestMoves: number[] | null = null;
+  let bestLen = firstSolution ? 31 : 23;
+  for (const v of views) { v.d1 = 0; v.rootIdx = 0; }
   let nodes = 0, curLimit = 0, p2FoundLen = -1;
   const path = new Int8Array(40);
   const epBuf = new Int8Array(12), epTmp = new Int8Array(12), slBuf = new Int8Array(4);
 
   function phase2(depth: number, togo: number, cp: number, ud: number, sl2: number, last: number): boolean {
     if (togo <= 6) {
-      const key = (((cp << 16) | ud) + 1) >>> 0;
-      let idx = p2Hash(key, sl2);
-      while (p2Key[idx] !== 0) {
-        if (p2Key[idx] === key && ((p2Val[idx] >>> 27) === sl2)) {
-          const val = p2Val[idx], d = val & 7;
-          if (d <= togo) {
-            let pk = (val >>> 3) & 0xFFFFFF;
-            for (let i = 0; i < d; i++) { path[depth + i] = MOVES2[pk & 15]; pk >>>= 4; }
-            p2FoundLen = depth + d;
-            return true;
-          }
-          return false;
-        }
-        idx = (idx + 1) & P2_MASK;
-      }
-      return false;
+      p2FoundLen = finishPhase2(cp, ud, sl2, togo, path, depth);
+      return p2FoundLen >= 0;
     }
     if (++nodes > curLimit) return false;
     const h = Math.max(
@@ -841,6 +711,7 @@ function solveTwoPhase6(
     else for (let i = 0; i < len; i++) raw[i] = INV_MOVE[map[path[len - 1 - i]]];
     const simp = simplifyMoves(raw);
     if (simp.length < bestLen) { bestMoves = simp; bestLen = simp.length; }
+    if (firstSolution && bestMoves !== null) curLimit = -1;
   }
 
   function startPhase2(v: TPView, d1: number, cp: number): void {
@@ -857,10 +728,10 @@ function solveTwoPhase6(
       cpSlice2Pdb[cpClass[cp] * 24 + slice2Conj[sl2 * 16 + cpSym[cp]]],
       udSlice2Pdb[udClass[ud] * 24 + slice2Conj[sl2 * 16 + udSym[ud]]]
     );
-    const d2Limit = bestMoves === null ? 11 : (d1 <= 8 ? 11 : d1 === 9 ? 10 : d1 === 10 ? 9 : 8);
+    const d2Limit = firstSolution ? 18 : bestMoves === null ? 11 : (d1 <= 8 ? 11 : d1 === 9 ? 10 : d1 === 10 ? 9 : 8);
     const maxD2 = Math.min(bestLen - 1 - d1, d2Limit);
     if (d2min > maxD2) return;
-    const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
+    const last = firstSolution || d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
     if (d2min <= 6) {
       if (phase2(d1, Math.min(6, maxD2), cp, ud, sl2, last)) { recordSol(v, p2FoundLen); return; }
     }
@@ -913,17 +784,17 @@ function solveTwoPhase6(
       if (nt < 7 && flipDist[nfl0] > nt) continue;
       const nsl0 = slice1Move[sl0B + m];
       if (nt < 5 && sliceDist[nsl0] > nt) continue;
-      if (nt < 10) {
+      if (nt < 9) {
         const fs0 = nfl0 * 495 + nsl0;
         const tw0c = coConj[ntw0 * 16 + fsSym[fs0]];
         const b0 = fstPdb[fsClass[fs0] * ROW_BYTES + (tw0c >> 1)];
         if (((tw0c & 1) ? (b0 >>> 4) : (b0 & 15)) > nt) continue;
       }
 
-      // 2. Total-length pruning via Axis 1 & Axis 2 FST9 when rem < 10
+      // Bound the full solution length in the other two axes.
       const m1 = axis1Move[m], m2 = axis2Move[m];
       const ntw1 = coMove[tw1B + m1], nfl1 = flipMove[fl1B + m1], nsl1 = slice1Move[sl1B + m1];
-      if (rem < 10) {
+      if (rem < 9) {
         if (rem < 6 && twistDist[ntw1] > rem) continue;
         if (rem < 7 && flipDist[nfl1] > rem) continue;
         if (rem < 5 && sliceDist[nsl1] > rem) continue;
@@ -933,7 +804,7 @@ function solveTwoPhase6(
         if (((tw1c & 1) ? (b1 >>> 4) : (b1 & 15)) > rem) continue;
       }
       const ntw2 = coMove[tw2B + m2], nfl2 = flipMove[fl2B + m2], nsl2 = slice1Move[sl2B + m2];
-      if (rem < 10) {
+      if (rem < 9) {
         if (rem < 6 && twistDist[ntw2] > rem) continue;
         if (rem < 7 && flipDist[nfl2] > rem) continue;
         if (rem < 5 && sliceDist[nsl2] > rem) continue;
@@ -943,9 +814,7 @@ function solveTwoPhase6(
         if (((tw2c & 1) ? (b2 >>> 4) : (b2 & 15)) > rem) continue;
       }
 
-      // 3. CornerPDB total-length pruning when rem <= 10
       const ncp0 = cpMove[cp0B + m];
-      if (rem <= 10 && cornerPdb[cpClass[ncp0] * 2187 + coConj[ntw0 * 16 + cpSym[ncp0]]] > rem) continue;
 
       path[depth] = m;
       phase1(v, depth + 1, nt, ntw0, nfl0, nsl0, ncp0, ntw1, nfl1, nsl1, ntw2, nfl2, nsl2, (m / 3) | 0);
@@ -956,7 +825,7 @@ function solveTwoPhase6(
   const perView = Math.floor(nodeBudget / 6);
   const viewNodes = new Int32Array(6);
 
-  // Interleave all 6 views by their current d1, resuming seamlessly at (v.d1, v.rootIdx) with ZERO repeated work!
+  // Interleave the six views by their current phase-one depth.
   for (;;) {
     // Find minimum v.d1 among active views
     let minActiveD1 = 999;
@@ -976,7 +845,7 @@ function solveTwoPhase6(
       progressed = true;
 
       const d1 = v.d1;
-      if (d1 < 10) {
+      if (d1 < 9) {
         const fs = v.fl0 * 495 + v.sl0;
         const tw2 = coConj[v.tw0 * 16 + fsSym[fs]];
         const byte = fstPdb[fsClass[fs] * ROW_BYTES + (tw2 >> 1)];
@@ -988,14 +857,14 @@ function solveTwoPhase6(
       }
 
       const before = nodes;
-      curLimit = bestMoves === null ? before + 500_000 : before + Math.max(0, perView - viewNodes[vi]);
+      curLimit = firstSolution ? Infinity : bestMoves === null ? before + 500_000 : before + Math.max(0, perView - viewNodes[vi]);
 
       if (d1 === 0) {
         if (v.tw0 === 0 && v.fl0 === 0 && v.sl0 === 0) startPhase2(v, 0, v.cp0);
         v.d1 = 1;
         v.rootIdx = 0;
       } else {
-        // Expand root moves starting from v.rootIdx!
+        // Continue at the next root move for this view.
         const next0 = NEXT1[6];
         const nt = d1 - 1;
         const tw0B = v.tw0 * 18, fl0B = v.fl0 * 18, sl0B = v.sl0 * 18, cp0B = v.cp0 * 18;
@@ -1017,7 +886,7 @@ function solveTwoPhase6(
             if (nt < 6 && twistDist[ntw0] > nt) ok = false;
             else if (nt < 7 && flipDist[nfl0] > nt) ok = false;
             else if (nt < 5 && sliceDist[nsl0] > nt) ok = false;
-            else if (nt < 10) {
+            else if (nt < 9) {
               const fs0 = nfl0 * 495 + nsl0, tw0c = coConj[ntw0 * 16 + fsSym[fs0]];
               const b0 = fstPdb[fsClass[fs0] * ROW_BYTES + (tw0c >> 1)];
               if (((tw0c & 1) ? (b0 >>> 4) : (b0 & 15)) > nt) ok = false;
@@ -1044,400 +913,227 @@ function solveTwoPhase6(
         }
       }
       viewNodes[vi] += nodes - before;
+      if (firstSolution && bestMoves !== null) return bestMoves;
+      if (bestMoves === null && nodes > curLimit) return null;
     }
     if (!progressed) break;
   }
-  return { moves: bestMoves, nodes };
+  return bestMoves;
 }
 
-// ============================================================
-// 7. Stage 2: Exact IDA* (3-Axis FST9 + CornerPDB + L1 filters + DEPTH5_MAP)
-// ============================================================
-const idaPath = new Int8Array(32);
-let idaNodes = 0, idaLimit = 0, idaFoundLen = -1;
+// The first-phase coordinates identify a left coset of H, the phase-two
+// subgroup.  For words A and B, H A S = H B implies A S B^-1 belongs
+// to H.  A solution of the input S is then B^-1, a path in H, and A.
+function subgroupDistance(tw: number, fl: number, sl: number): number {
+  const fs = fl * 495 + sl;
+  const t = coConj[tw * 16 + fsSym[fs]];
+  const value = fstPdb[fsClass[fs] * ROW_BYTES + (t >> 1)];
+  return (value >> ((t & 1) * 4)) & 15;
+}
 
-function idaSearch(
-  cube: Cube,
-  maxDepth: number,
-  nodeBudget: number,
-  minDepth = 0,
-  forbidFirstMove = -1
-): { moves: number[] | null; nodes: number; exhausted: boolean } {
-  const c0 = cube, c1 = conjugateCube(cube, AXIS_SYMS[1]), c2 = conjugateCube(cube, AXIS_SYMS[2]);
-  const tw0 = encodeCO(c0.co), fl0 = encodeEO(c0.eo), sl0 = encodeSlice1(c0.ep), cp0 = encodePerm8(c0.cp);
-  const tw1 = encodeCO(c1.co), fl1 = encodeEO(c1.eo), sl1 = encodeSlice1(c1.ep);
-  const tw2 = encodeCO(c2.co), fl2 = encodeEO(c2.eo), sl2 = encodeSlice1(c2.ep);
-  const e0_0 = getE3(c0, 0, 1, 2), e1_0 = getE3(c0, 3, 4, 5), e2_0 = getE3(c0, 6, 7, 8), e3_0 = getE3(c0, 9, 10, 11);
+// Right multiplication by S acts independently on twist, flip and slice.
+// Tabulating those three small permutations makes each endpoint lookup O(1).
+function bridgeTranslations(c: Cube) {
+  const twist = new Uint16Array(2187), flip = new Uint16Array(2048), slice = new Uint16Array(495);
+  const from = new Int8Array(12), to = new Int8Array(12);
+  for (let i = 0; i < twist.length; i++) {
+    decodeCO(i, from);
+    for (let j = 0; j < 8; j++) to[j] = (from[c.cp[j]] + c.co[j]) % 3;
+    twist[i] = encodeCO(to);
+  }
+  for (let i = 0; i < flip.length; i++) {
+    decodeEO(i, from);
+    for (let j = 0; j < 12; j++) to[j] = from[c.ep[j]] ^ c.eo[j];
+    flip[i] = encodeEO(to);
+  }
+  for (let i = 0; i < slice.length; i++) {
+    decodeSlice1(i, from);
+    for (let j = 0; j < 12; j++) to[j] = from[c.ep[j]];
+    slice[i] = encodeSlice1(to);
+  }
+  return { twist, flip, slice };
+}
 
-  const fstH = (tw: number, fl: number, sl: number): number => {
-    const fs = fl * 495 + sl, tw2 = coConj[tw * 16 + fsSym[fs]];
-    const byte = fstPdb[fsClass[fs] * ROW_BYTES + (tw2 >> 1)];
-    return (tw2 & 1) ? (byte >>> 4) : (byte & 15);
-  };
-  const h0 = Math.max(
-    fstH(tw0, fl0, sl0), fstH(tw1, fl1, sl1), fstH(tw2, fl2, sl2),
-    cornerPdb[cpClass[cp0] * 2187 + coConj[tw0 * 16 + cpSym[cp0]]]
-  );
-  if (h0 > maxDepth) return { moves: null, nodes: 1, exhausted: true };
+// Both ends share this index. Each bucket is one H coset and holds every
+// canonical word up to the cutoff whose first move is outside H. Initial
+// moves in H can be absorbed directly into the middle of the solution.
+function buildBridgeIndex() {
+  const radius = 5;
+  const wordCount = 277_390; // 277,389 canonical words, including the empty word, plus a null link.
+  const hashSize = 1 << 18;
+  const keys = new Uint32Array(hashSize), slots = new Uint32Array(hashSize);
+  const heads = new Uint32Array(hashSize), links = new Uint32Array(wordCount);
+  const words = new Uint32Array(wordCount), lengths = new Uint8Array(wordCount);
+  const cornerRows = new Uint32Array(wordCount), inverseCornerRows = new Uint32Array(wordCount);
+  const edgePerm = new Uint8Array(wordCount * 12), inverseEdges = new Uint8Array(wordCount * 12);
+  const end = [1];
+  let buckets = 1, count = 0;
+  slots[0] = 1;
 
-  if (forbidFirstMove < 0 && h0 <= 5) {
-    const k1 = hashState1(cp0, tw0, e0_0, e1_0, e2_0, e3_0);
-    const k2 = hashState2(cp0, tw0, e0_0, e1_0, e2_0, e3_0);
-    let idx = k1 & D5_MASK;
-    while (d5K1[idx] !== 0) {
-      if (d5K1[idx] === k1 && d5K2[idx] === k2) {
-        const val = d5Val[idx], d = val & 7;
-        if (d <= maxDepth) {
-          const out: number[] = []; let pk = val >>> 3;
-          for (let i = 0; i < d; i++) { out.push(pk & 31); pk >>>= 5; }
-          if (cube.clone().apply(out).isSolved()) return { moves: out, nodes: 1, exhausted: false };
-        }
-        break;
-      }
-      idx = (idx + 1) & D5_MASK;
-    }
-    if (maxDepth <= 5) return { moves: null, nodes: 1, exhausted: true };
+  function slot(key: number): number {
+    const mix = Math.imul(key ^ (key >>> 16), 0x85ebca6b);
+    let pos = (mix ^ (mix >>> 13)) & (hashSize - 1);
+    while (slots[pos] && keys[slots[pos] - 1] !== key) pos = (pos + 1) & (hashSize - 1);
+    return pos;
   }
 
-  idaNodes = 0; idaLimit = nodeBudget; idaFoundLen = -1;
-
-  // Deterministic root move ordering: lowest child heuristic first
-  const rootOrder = new Int8Array(18);
-  {
-    const scored: { m: number; h: number }[] = [];
-    for (let m = 0; m < 18; m++) {
-      const ntw0 = coMove[tw0 * 18 + m], nfl0 = flipMove[fl0 * 18 + m], nsl0 = slice1Move[sl0 * 18 + m], ncp0 = cpMove[cp0 * 18 + m];
-      const m1 = axis1Move[m], m2 = axis2Move[m];
-      const hc = cornerPdb[cpClass[ncp0] * 2187 + coConj[ntw0 * 16 + cpSym[ncp0]]];
-      const hSum =
-        fstH(ntw0, nfl0, nsl0) +
-        fstH(coMove[tw1 * 18 + m1], flipMove[fl1 * 18 + m1], slice1Move[sl1 * 18 + m1]) +
-        fstH(coMove[tw2 * 18 + m2], flipMove[fl2 * 18 + m2], slice1Move[sl2 * 18 + m2]) +
-        hc;
-      scored.push({ m, h: hSum * 32 + m });
-    }
-    scored.sort((a, b) => a.h - b.h);
-    for (let i = 0; i < 18; i++) rootOrder[i] = scored[i].m;
+  const permutations = new Uint8Array(40320 * 8), invPerm = new Uint32Array(40320);
+  const perm = new Int8Array(8), inv = new Int8Array(8);
+  for (let cp = 0; cp < 40320; cp++) {
+    decodePerm8(cp, perm);
+    permutations.set(perm, cp * 8);
+    for (let j = 0; j < 8; j++) inv[perm[j]] = j;
+    invPerm[cp] = encodePerm8(inv) * 8;
   }
-
-  function dfs(
-    depth: number, togo: number,
-    tw0: number, fl0: number, sl0: number, cp0: number,
-    tw1: number, fl1: number, sl1: number,
-    tw2: number, fl2: number, sl2: number,
-    last: number
-  ): boolean {
-    if (togo === 5) {
-      let e0 = e0_0, e1 = e1_0, e2 = e2_0, e3 = e3_0;
-      for (let i = 0; i < depth; i++) {
-        const pm = idaPath[i];
-        e0 = e3Move[e0 * 18 + pm]; e1 = e3Move[e1 * 18 + pm];
-        e2 = e3Move[e2 * 18 + pm]; e3 = e3Move[e3 * 18 + pm];
+  const ep = Array.from({ length: radius + 1 }, () => new Uint8Array(12));
+  for (let j = 0; j < 12; j++) ep[0][j] = j;
+  function visit(tw: number, fl: number, sl: number, cp: number, last: number, word: number, d: number, goal: number): void {
+    if (d < goal) {
+      for (const m of NEXT1[last]) {
+        if (d === 0 && IN_MOVES2[m]) continue;
+        for (let j = 0; j < 12; j++) ep[d + 1][j] = ep[d][MOVE_CUBES[m].ep[j]];
+        visit(coMove[tw * 18 + m], flipMove[fl * 18 + m], slice1Move[sl * 18 + m], cpMove[cp * 18 + m],
+              (m / 3) | 0, word * 32 + m, d + 1, goal);
       }
-      const k1 = hashState1(cp0, tw0, e0, e1, e2, e3);
-      const k2 = hashState2(cp0, tw0, e0, e1, e2, e3);
-      let idx = k1 & D5_MASK;
-      while (d5K1[idx] !== 0) {
-        if (d5K1[idx] === k1 && d5K2[idx] === k2) {
-          const val = d5Val[idx], d = val & 7;
-          let pk = val >>> 3;
-          for (let i = 0; i < d; i++) { idaPath[depth + i] = pk & 31; pk >>>= 5; }
-          idaFoundLen = depth + d;
-          return true;
-        }
-        idx = (idx + 1) & D5_MASK;
-      }
-      return false;
+      return;
     }
-
-    const next = depth === 0 ? rootOrder : NEXT1[last];
-    const nt = togo - 1;
-    const tw0B = tw0 * 18, fl0B = fl0 * 18, sl0B = sl0 * 18, cp0B = cp0 * 18;
-    const tw1B = tw1 * 18, fl1B = fl1 * 18, sl1B = sl1 * 18;
-    const tw2B = tw2 * 18, fl2B = fl2 * 18, sl2B = sl2 * 18;
-
-    if (nt >= 10) {
-      for (let i = 0; i < next.length; i++) {
-        const m = next[i];
-        if (depth === 0 && m === forbidFirstMove) continue;
-        if (++idaNodes > idaLimit) return false;
-        const ntw0 = coMove[tw0B + m], ncp0 = cpMove[cp0B + m];
-        if (nt === 10 && cornerPdb[cpClass[ncp0] * 2187 + coConj[ntw0 * 16 + cpSym[ncp0]]] > 10) continue;
-        const m1 = axis1Move[m], m2 = axis2Move[m];
-        idaPath[depth] = m;
-        if (dfs(depth + 1, nt, ntw0, flipMove[fl0B + m], slice1Move[sl0B + m], ncp0,
-          coMove[tw1B + m1], flipMove[fl1B + m1], slice1Move[sl1B + m1],
-          coMove[tw2B + m2], flipMove[fl2B + m2], slice1Move[sl2B + m2], (m / 3) | 0)) return true;
-        if (idaNodes > idaLimit) return false;
-      }
-      return false;
+    const key = (tw * 2048 + fl) * 495 + sl, pos = slot(key);
+    if (!slots[pos]) {
+      keys[buckets] = key;
+      slots[pos] = ++buckets;
     }
+    const id = ++count, bucket = slots[pos] - 1;
+    if (id >= wordCount) throw new Error('Bridge index capacity exceeded');
+    words[id] = word; lengths[id] = d;
+    links[id] = heads[bucket]; heads[bucket] = id;
+    cornerRows[id] = cp * 8; inverseCornerRows[id] = invPerm[cp];
+    edgePerm.set(ep[d], id * 12);
+    for (let j = 0; j < 12; j++) inverseEdges[id * 12 + ep[d][j]] = j;
+  }
+  for (let depth = 0; depth <= radius; depth++) {
+    visit(0, 0, 0, 0, 6, 0, 0, depth);
+    if (depth) end.push(buckets);
+  }
+  function head(tw: number, fl: number, sl: number): number {
+    const pos = slot((tw * 2048 + fl) * 495 + sl);
+    return slots[pos] ? heads[slots[pos] - 1] : 0;
+  }
+  return { keys, heads, links, words, lengths, cornerRows, inverseCornerRows, edgePerm,
+           inverseEdges, permutations, end, head, radius };
+}
 
-    for (let i = 0; i < next.length; i++) {
-      const m = next[i];
-      if (depth === 0 && m === forbidFirstMove) continue;
-      if (++idaNodes > idaLimit) return false;
-
-      // 1. Axis 0 (L1 1D pre-filters + FST9)
-      const ntw0 = coMove[tw0B + m];
-      if (nt < 6 && twistDist[ntw0] > nt) continue;
-      const nfl0 = flipMove[fl0B + m];
-      if (nt < 7 && flipDist[nfl0] > nt) continue;
-      const nsl0 = slice1Move[sl0B + m];
-      if (nt < 5 && sliceDist[nsl0] > nt) continue;
-      const fs0 = nfl0 * 495 + nsl0, tw0c = coConj[ntw0 * 16 + fsSym[fs0]];
-      const b0 = fstPdb[fsClass[fs0] * ROW_BYTES + (tw0c >> 1)];
-      if (((tw0c & 1) ? (b0 >>> 4) : (b0 & 15)) > nt) continue;
-
-      // 2. Axis 1 (L1 1D pre-filters + FST9)
-      const m1 = axis1Move[m];
-      const ntw1 = coMove[tw1B + m1];
-      if (nt < 6 && twistDist[ntw1] > nt) continue;
-      const nfl1 = flipMove[fl1B + m1];
-      if (nt < 7 && flipDist[nfl1] > nt) continue;
-      const nsl1 = slice1Move[sl1B + m1];
-      if (nt < 5 && sliceDist[nsl1] > nt) continue;
-      const fs1 = nfl1 * 495 + nsl1, tw1c = coConj[ntw1 * 16 + fsSym[fs1]];
-      const b1 = fstPdb[fsClass[fs1] * ROW_BYTES + (tw1c >> 1)];
-      if (((tw1c & 1) ? (b1 >>> 4) : (b1 & 15)) > nt) continue;
-
-      // 3. Axis 2 (L1 1D pre-filters + FST9)
-      const m2 = axis2Move[m];
-      const ntw2 = coMove[tw2B + m2];
-      if (nt < 6 && twistDist[ntw2] > nt) continue;
-      const nfl2 = flipMove[fl2B + m2];
-      if (nt < 7 && flipDist[nfl2] > nt) continue;
-      const nsl2 = slice1Move[sl2B + m2];
-      if (nt < 5 && sliceDist[nsl2] > nt) continue;
-      const fs2 = nfl2 * 495 + nsl2, tw2c = coConj[ntw2 * 16 + fsSym[fs2]];
-      const b2 = fstPdb[fsClass[fs2] * ROW_BYTES + (tw2c >> 1)];
-      if (((tw2c & 1) ? (b2 >>> 4) : (b2 & 15)) > nt) continue;
-
-      // 4. Exact 8-Corner PDB
-      const ncp0 = cpMove[cp0B + m];
-      if (cornerPdb[cpClass[ncp0] * 2187 + coConj[ntw0 * 16 + cpSym[ncp0]]] > nt) continue;
-
-      idaPath[depth] = m;
-      if (dfs(depth + 1, nt, ntw0, nfl0, nsl0, ncp0, ntw1, nfl1, nsl1, ntw2, nfl2, nsl2, (m / 3) | 0)) return true;
-      if (idaNodes > idaLimit) return false;
+function bridgeSearch(cube: Cube, initial: number[], index: ReturnType<typeof buildBridgeIndex>, span: number): number[] {
+  let best = initial;
+  const middle = new Int8Array(20), prefix = new Int8Array(16);
+  const corners = new Int8Array(8), edges = new Int8Array(12), slice = new Int8Array(4);
+  const leftCorners = new Int8Array(8), leftEdges = new Int8Array(12);
+  const cornerRow = new Int32Array(16);
+  const edgeRow = Array.from({ length: 16 }, () => new Int8Array(12));
+  const inverse = invertCube(cube);
+  let middleLength = 0;
+  function connect(cp: number, ud: number, sl: number, remaining: number, depth: number, last: number): boolean {
+    if (remaining <= 6) {
+      middleLength = finishPhase2(cp, ud, sl, remaining, middle, depth);
+      return middleLength >= 0;
+    }
+    if (cpSlice2Pdb[cpClass[cp] * 24 + slice2Conj[sl * 16 + cpSym[cp]]] > remaining ||
+        udSlice2Pdb[udClass[ud] * 24 + slice2Conj[sl * 16 + udSym[ud]]] > remaining) return false;
+    for (const i of NEXT2[last]) {
+      middle[depth] = MOVES2[i];
+      if (connect(cpMove2[cp * 10 + i], udMove2[ud * 10 + i], slice2Move[sl * 10 + i],
+                  remaining - 1, depth + 1, MOVES2_FACE[i])) return true;
     }
     return false;
   }
 
-  for (let bound = Math.max(6, h0, minDepth); bound <= maxDepth; bound++) {
-    if (dfs(0, bound, tw0, fl0, sl0, cp0, tw1, fl1, sl1, tw2, fl2, sl2, 6)) {
-      const sol = Array.from(idaPath.subarray(0, idaFoundLen));
-      if (cube.clone().apply(sol).isSolved()) return { moves: sol, nodes: idaNodes, exhausted: false };
-    }
-    if (idaNodes > idaLimit) return { moves: null, nodes: idaNodes, exhausted: false };
-  }
-  return { moves: null, nodes: idaNodes, exhausted: true };
-}
+  for (const sym of AXIS_SYMS) for (const backwards of [false, true]) {
+    const map = symMove[symInv[sym]];
+    const c = conjugateCube(backwards ? inverse : cube, sym);
+    const tr = bridgeTranslations(c);
+    edgeRow[0].set(c.ep);
+    cornerRow[0] = encodePerm8(c.cp);
+    let work = 0, firstA = 0, depthA = 0, maxB = 0;
+    const limit = 5_000_000;
 
-// Contiguous window shortener: re-solve solution windows with exact IDA* and splice shorter segments in
-function shortenWindows(sol: number[], maxWin: number, perWinBudget: number, totalBudget: number): { moves: number[]; nodes: number } {
-  let cur = simplifyMoves(sol);
-  let spent = 0;
-  let improved = true;
-  while (improved && spent < totalBudget) {
-    improved = false;
-    const maxW = Math.min(maxWin, cur.length - 1);
-    for (let w = 6; w <= maxW && spent < totalBudget; w++) {
-      for (let i = 0; i + w <= cur.length && spent < totalBudget; i++) {
-        const sub = new Cube();
-        for (let k = i + w - 1; k >= i; k--) sub.turn(INV_MOVE[cur[k]]);
-        const res = idaSearch(sub, w - 1, Math.min(perWinBudget, totalBudget - spent));
-        spent += res.nodes;
-        if (res.moves) {
-          cur = simplifyMoves([...cur.slice(0, i), ...res.moves, ...cur.slice(i + w)]);
-          improved = true;
-          break;
-        }
-      }
-      if (improved) break;
-    }
-  }
-  return { moves: cur, nodes: spent };
-}
-
-// ============================================================
-// 8. 3-Pass Fair Tiered Hybrid Driver (Deterministic, Zero Clock)
-// ============================================================
-interface EntryState {
-  id: string;
-  cube: Cube;
-  invCube: Cube;
-  views: TPView[];
-  best: number[];
-  provenNoDepth: number;
-}
-
-function solveSet(items: { id: string; cube: Cube }[]): Map<string, number[]> {
-  const states: EntryState[] = [];
-
-  // Pass 1: Fast 3-axis-pruned 6-view Two-Phase on every cube (3M nodes/cube -> ~3s total)
-  for (const item of items) {
-    const invCube = invertCube(item.cube);
-    const views = buildViews(item.cube, invCube);
-    if (item.cube.isSolved()) {
-      states.push({ id: item.id, cube: item.cube, invCube, views, best: [], provenNoDepth: 0 });
-      continue;
-    }
-    const tp = solveTwoPhase6(views, 3_000_000);
-    states.push({
-      id: item.id,
-      cube: item.cube,
-      invCube,
-      views,
-      best: tp.moves ?? [],
-      provenNoDepth: 0,
-    });
-  }
-
-  // Pass 2: Fast exact IDA* window shortening + exhaustive depth <= 15 whole-cube check on every cube
-  for (const st of states) {
-    if (st.best.length <= 5) continue;
-    const ws = shortenWindows(st.best, 13, 100_000, 300_000);
-    if (ws.moves.length < st.best.length) st.best = ws.moves;
-
-    const target = Math.min(15, st.best.length - 1);
-    if (target > st.provenNoDepth) {
-      const res = idaSearch(st.cube, target, 2_200_000, st.provenNoDepth + 1);
-      if (res.moves && res.moves.length < st.best.length) {
-        st.best = simplifyMoves(res.moves);
-        if (st.best.length > 1) {
-          const res2 = idaSearch(st.cube, st.best.length - 1, 800_000, st.provenNoDepth + 1);
-          if (res2.moves && res2.moves.length < st.best.length) st.best = simplifyMoves(res2.moves);
-          else if (res2.exhausted) st.provenNoDepth = st.best.length - 1;
-        }
-      } else if (res.exhausted) {
-        st.provenNoDepth = target;
-      }
-    }
-  }
-
-  // Pass 3: Strictly bounded fair tiered rescue pool (145M nodes max across all 10 cubes)
-  // Thanks to per-view (d1, rootIdx) resumption, every Pass 3 call continues seamlessly with ZERO repeated work!
-  let poolNodes = 145_000_000;
-
-  const byWorst = (): EntryState[] =>
-    states.slice().sort((a, b) => (b.best.length - a.best.length) || (a.id < b.id ? -1 : 1));
-
-  const runTpStep = (st: EntryState, maxBgt: number): void => {
-    const bgt = Math.min(maxBgt, poolNodes);
-    if (bgt < 500_000) return;
-    const tp = solveTwoPhase6(st.views, bgt, st.best);
-    poolNodes -= tp.nodes;
-    if (tp.moves && tp.moves.length < st.best.length) {
-      st.best = tp.moves;
-      const ws = shortenWindows(st.best, 13, 100_000, Math.min(300_000, Math.max(0, poolNodes)));
-      poolNodes -= ws.nodes;
-      if (ws.moves.length < st.best.length) st.best = ws.moves;
-    }
-  };
-
-  // Tier A1: Rescue all >= 19 cubes first (8M TP6 each)
-  for (const st of byWorst()) {
-    if (poolNodes <= 0) break;
-    if (st.best.length < 19 || st.provenNoDepth >= st.best.length - 1) continue;
-    runTpStep(st, 8_000_000);
-  }
-
-  // Tier A2: Rescue all >= 18 cubes (8M TP6 each; any cube still at 19 gets another 8M!)
-  for (const st of byWorst()) {
-    if (poolNodes <= 0) break;
-    if (st.best.length < 18 || st.provenNoDepth >= st.best.length - 1) continue;
-    runTpStep(st, 8_000_000);
-  }
-
-  // Tier B: For any cube STILL at >= 19, run 14M TP6 + LNS window shortening + 10M Exact IDA* depth 16
-  for (const st of byWorst()) {
-    if (poolNodes <= 0) break;
-    if (st.best.length < 19 || st.provenNoDepth >= st.best.length - 1) continue;
-    runTpStep(st, 14_000_000);
-    if (st.best.length >= 19 && poolNodes > 1_000_000) {
-      const target = Math.min(16, st.best.length - 1);
-      if (target > st.provenNoDepth) {
-        const res = idaSearch(st.cube, target, Math.min(10_000_000, poolNodes), st.provenNoDepth + 1);
-        poolNodes -= res.nodes;
-        if (res.moves && res.moves.length < st.best.length) st.best = simplifyMoves(res.moves);
-        else if (res.exhausted) st.provenNoDepth = target;
-      }
-    }
-    if (st.best.length >= 18 && poolNodes > 500_000) {
-      const lnsCap = Math.min(1_500_000, poolNodes);
-      let lnsSpent = 0;
-      for (const w of [9, 10, 11]) {
-        if (w >= st.best.length || lnsSpent >= lnsCap) break;
-        for (let i = 0; i + w <= st.best.length && lnsSpent < lnsCap; i += 2) {
-          const sub = new Cube();
-          for (let k = i + w - 1; k >= i; k--) sub.turn(INV_MOVE[st.best[k]]);
-          const alt = idaSearch(sub, w, Math.min(150_000, lnsCap - lnsSpent), 6, st.best[i]);
-          lnsSpent += alt.nodes;
-          if (alt.moves) {
-            const cand = simplifyMoves([...st.best.slice(0, i), ...alt.moves, ...st.best.slice(i + w)]);
-            if (cand.length < st.best.length) {
-              st.best = cand;
-            } else if (cand.length === st.best.length && lnsSpent < lnsCap) {
-              const ws = shortenWindows(cand, 13, 120_000, Math.min(300_000, lnsCap - lnsSpent));
-              lnsSpent += ws.nodes;
-              if (ws.moves.length < st.best.length) st.best = ws.moves;
-            }
+    // For a prefix P and an indexed right endpoint R we have
+    // A S P R^-1 in H. Only its corner and edge permutations are needed.
+    function joinEnds(depth: number, firstR: number): void {
+      const baseCP = cornerRow[depth] * 8, baseEP = edgeRow[depth];
+      for (let a = firstA; a; a = index.links[a]) {
+        const aLength = index.lengths[a];
+        if (aLength > depthA + 1) continue;
+        for (let j = 0; j < 8; j++) leftCorners[j] = index.permutations[index.cornerRows[a] + index.permutations[baseCP + j]];
+        for (let j = 0; j < 12; j++) leftEdges[j] = index.edgePerm[a * 12 + baseEP[j]];
+        for (let r = firstR; r; r = index.links[r]) {
+          if (++work >= limit) return;
+          const rLength = index.lengths[r], lengthB = depth + rLength;
+          if (lengthB + aLength > span || lengthB < aLength || (backwards && lengthB === aLength)) continue;
+          if (depth && rLength) {
+            const prev = (prefix[depth - 1] / 3) | 0;
+            const next = ((index.words[r] & 31) / 3) | 0;
+            if (prev === next) continue;
           }
-        }
-      }
-      poolNodes -= lnsSpent;
-    }
-  }
-
-  // Tier C: Spend remaining pool fairly across >= 18 cubes first, then >= 17 cubes!
-  for (let round = 0; round < 4 && poolNodes > 1_000_000; round++) {
-    let anyWork = false;
-    const minLen = round === 0 ? 18 : 17;
-    for (const st of byWorst()) {
-      if (poolNodes <= 1_000_000) break;
-      if (st.best.length < minLen || st.provenNoDepth >= st.best.length - 1) continue;
-      anyWork = true;
-      if (round <= 1) {
-        runTpStep(st, round === 0 ? 12_000_000 : 10_000_000);
-      } else if (round === 2) {
-        const target = Math.min(16, st.best.length - 1);
-        if (target > st.provenNoDepth) {
-          const res = idaSearch(st.cube, target, Math.min(10_000_000, poolNodes), st.provenNoDepth + 1);
-          poolNodes -= res.nodes;
-          if (res.moves && res.moves.length < st.best.length) st.best = simplifyMoves(res.moves);
-          else if (res.exhausted) st.provenNoDepth = target;
-        }
-      } else {
-        const target = Math.min(16, st.best.length - 1);
-        if (target > st.provenNoDepth) {
-          const res = idaSearch(st.invCube, target, Math.min(10_000_000, poolNodes), st.provenNoDepth + 1);
-          poolNodes -= res.nodes;
-          if (res.moves && res.moves.length < st.best.length) {
-            st.best = simplifyMoves(res.moves.slice().reverse().map((m) => INV_MOVE[m]));
-          } else if (res.exhausted) {
-            st.provenNoDepth = target;
-          }
+          const room = Math.min(11, best.length - 1 - aLength - lengthB);
+          if (room < 0) continue;
+          const rcp = index.inverseCornerRows[r], rep = r * 12;
+          for (let j = 0; j < 8; j++) corners[j] = leftCorners[index.permutations[rcp + j]];
+          const cp = encodePerm8(corners);
+          for (let j = 0; j < 4; j++) slice[j] = leftEdges[index.inverseEdges[rep + 8 + j]] - 8;
+          const sl = encodePerm4(slice);
+          if (cpSlice2Pdb[cpClass[cp] * 24 + slice2Conj[sl * 16 + cpSym[cp]]] > room) continue;
+          for (let j = 0; j < 8; j++) edges[j] = leftEdges[index.inverseEdges[rep + j]];
+          if (!connect(cp, encodePerm8(edges), sl, room, 0, 6)) continue;
+          const answer: number[] = [];
+          for (let i = 0; i < depth; i++) answer.push(map[prefix[i]]);
+          let word = index.words[r];
+          for (let i = 0; i < rLength; i++, word >>>= 5) answer.push(map[INV_MOVE[word & 31]]);
+          for (let i = 0; i < middleLength; i++) answer.push(map[middle[i]]);
+          word = index.words[a];
+          for (let i = aLength - 1; i >= 0; i--) answer.push(map[(word >>> (i * 5)) & 31]);
+          const candidate = simplifyMoves(backwards ? answer.reverse().map(m => INV_MOVE[m]) : answer);
+          if (candidate.length < best.length) best = candidate;
         }
       }
     }
-    if (!anyWork && minLen === 17) break;
-  }
 
-  const out = new Map<string, number[]>();
-  for (const st of states) {
-    if (!st.cube.clone().apply(st.best).isSolved()) {
-      const fb = solveTwoPhase6(st.views, 2_000_000);
-      st.best = fb.moves ?? [];
+    function visit(tw: number, fl: number, sl: number, depth: number, last: number): void {
+      if (++work >= limit) return;
+      const remaining = maxB - depth;
+      if (remaining <= index.radius) {
+        const r = index.head(tw, fl, sl);
+        if (r) joinEnds(depth, r);
+        return;
+      }
+      if (tw === 0 && fl === 0 && sl === 0 && depth && !IN_MOVES2[prefix[depth - 1]]) joinEnds(depth, 1);
+      const next = NEXT1[last], cpBase = cornerRow[depth] * 18;
+      const nt = remaining - 1;
+      for (let k = 0; k < next.length; k++) {
+        const m = next[k];
+        const t = coMove[tw * 18 + m], f = flipMove[fl * 18 + m], s = slice1Move[sl * 18 + m];
+        if (nt < 9 && subgroupDistance(t, f, s) > nt) continue;
+        prefix[depth] = m;
+        cornerRow[depth + 1] = cpMove[cpBase + m];
+        for (let j = 0; j < 12; j++) edgeRow[depth + 1][j] = edgeRow[depth][MOVE_CUBES[m].ep[j]];
+        visit(t, f, s, depth + 1, (m / 3) | 0);
+        if (work >= limit) return;
+      }
     }
-    out.set(st.id, st.best);
+
+    for (depthA = 0; depthA <= index.radius && work < limit; depthA++) {
+      maxB = Math.min(13, span - depthA);
+      for (let i = depthA ? index.end[depthA - 1] : 0; i < index.end[depthA]; i++) {
+        const key = index.keys[i], sl = key % 495, rest = (key - sl) / 495;
+        const t = tr.twist[rest >>> 11], f = tr.flip[rest & 2047], s = tr.slice[sl];
+        if (maxB < 9 && subgroupDistance(t, f, s) > maxB) continue;
+        firstA = index.heads[i];
+        visit(t, f, s, 0, 6);
+        if (work >= limit) break;
+      }
+    }
   }
-  return out;
+  return best;
 }
 
-// ============================================================
-// 9. Entrypoint (matching starter/main.ts contract)
-// ============================================================
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const ids = readdirSync(I).sort();
@@ -1446,9 +1142,37 @@ const items = ids.map((id) => ({
   cube: Cube.fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim()),
 }));
 
-const solutions = solveSet(items);
-for (const id of ids) {
-  const moves = solutions.get(id) ?? [];
+const bridgeIndex = buildBridgeIndex();
+for (const { id, cube } of items) {
+  const views = buildViews(cube, invertCube(cube));
+  const seed = cube.isSolved() ? [] : (solveTwoPhase6(views, 1_000_000) ?? solveTwoPhase6(views, 0, true));
+  if (seed === null) throw new Error("No two-phase solution for " + id);
+  let best = seed;
+  if (best.length > 14) best = bridgeSearch(cube, best, bridgeIndex, 11);
+  if (best.length >= 18) best = bridgeSearch(cube, best, bridgeIndex, 12);
+  const moves = cube.clone().apply(best).isSolved() ? best : seed;
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
+}
+
+// The phase-two table contains shortest completions. Both searches can
+// copy the last six moves directly, regardless of how they reached H.
+function finishPhase2(cp: number, ud: number, sl: number, remaining: number, path: Int8Array, depth: number): number {
+  const key = (((cp << 16) | ud) + 1) >>> 0;
+  let slot = p2Hash(key, sl);
+  while (p2Key[slot] !== 0) {
+    const value = p2Val[slot];
+    if (p2Key[slot] === key && (value >>> 27) === sl) {
+      const length = value & 7;
+      if (length > remaining) return -1;
+      let word = value >>> 3;
+      for (let i = 0; i < length; i++) {
+        path[depth + i] = MOVES2[word & 15];
+        word >>>= 4;
+      }
+      return depth + length;
+    }
+    slot = (slot + 1) & P2_MASK;
+  }
+  return -1;
 }
